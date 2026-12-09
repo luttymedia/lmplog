@@ -2,6 +2,7 @@
 create extension if not exists "uuid-ossp";
 
 -- Drop existing tables (idempotent reset)
+drop table if exists "keep_alive" cascade;
 drop table if exists "sessionMedia" cascade;
 drop table if exists "clipGroups" cascade;
 drop table if exists "clips" cascade;
@@ -120,3 +121,18 @@ create policy "Anyone can view sessionMedia" on storage.objects for select using
 create policy "Authenticated users can upload sessionMedia" on storage.objects for insert with check ( auth.role() = 'authenticated' and bucket_id = 'sessionMedia' );
 create policy "Users can update their own sessionMedia" on storage.objects for update using ( auth.uid() = owner and bucket_id = 'sessionMedia' );
 create policy "Users can delete their own sessionMedia" on storage.objects for delete using ( auth.uid() = owner and bucket_id = 'sessionMedia' );
+
+-- KEEP ALIVE (prevents Supabase free-tier inactivity pause)
+create table "keep_alive" (
+  "id" int primary key,
+  "last_ping" timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+alter table "keep_alive" enable row level security;
+
+create policy "Allow anon keep-alive read" on "keep_alive"
+  for select to anon using (id = 1);
+create policy "Allow anon keep-alive insert" on "keep_alive"
+  for insert to anon with check (id = 1);
+create policy "Allow anon keep-alive update" on "keep_alive"
+  for update to anon using (id = 1) with check (id = 1);
