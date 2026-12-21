@@ -2,23 +2,37 @@ name: Supabase Keep-Alive
 
 on:
   schedule:
-    # Runs at 09:00 UTC every 3 days
-    - cron: '0 9 */3 * *'
+    # Runs daily at 09:00 UTC to satisfy Supabase's rolling 7-day activity threshold
+    - cron: '0 9 * * *'
   workflow_dispatch:
 
 jobs:
   keep-alive:
     runs-on: ubuntu-latest
     steps:
-      - name: Ping Supabase (upsert keep_alive, fallback to sessions select)
+      - name: Send daily database activity burst to Supabase
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         run: |
+          set -euo pipefail
           URL="${SUPABASE_URL:-https://mrnlwkiiiiinbwdxjajo.supabase.co}"
           KEY="${SUPABASE_ANON_KEY:-eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1ybmx3a2lpaWlpbmJ3ZHhqYWpvIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODI0MDcwNTcsImV4cCI6MjA5Nzk4MzA1N30.e0YsppY4ErfZXJGM5Jxu9k9iLXW3mW_kQk9smx7jv3Q}"
-          NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
+          check_status() {
+            local label="$1"
+            local status="$2"
+            echo "${label} -> HTTP ${status}"
+            cat /tmp/resp.txt
+            echo ""
+            if [ "$status" -lt 200 ] || [ "$status" -ge 300 ]; then
+              echo "Request failed: ${label}"
+              exit 1
+            fi
+          }
+
+          # 1. Upsert keep_alive (write)
+          NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
           STATUS=$(curl -sS -o /tmp/resp.txt -w "%{http_code}" \
             -X POST "${URL}/rest/v1/keep_alive" \
             -H "apikey: ${KEY}" \
@@ -26,27 +40,36 @@ jobs:
             -H "Content-Type: application/json" \
             -H "Prefer: resolution=merge-duplicates,return=representation" \
             -d "{\"id\":1,\"last_ping\":\"${NOW}\"}")
+          check_status "POST keep_alive #1" "$STATUS"
 
-          echo "Upsert keep_alive HTTP status: ${STATUS}"
-          cat /tmp/resp.txt
-          echo ""
+          # 2. Read keep_alive
+          STATUS=$(curl -sS -o /tmp/resp.txt -w "%{http_code}" \
+            -X GET "${URL}/rest/v1/keep_alive?select=*" \
+            -H "apikey: ${KEY}" \
+            -H "Authorization: Bearer ${KEY}")
+          check_status "GET keep_alive" "$STATUS"
 
-          if [ "$STATUS" -ge 200 ] && [ "$STATUS" -lt 300 ]; then
-            exit 0
-          fi
+          # 3. Lightweight reads across app tables
+          STATUS=$(curl -sS -o /tmp/resp.txt -w "%{http_code}" \
+            -X GET "${URL}/rest/v1/sessions?select=id&limit=1" \
+            -H "apikey: ${KEY}" \
+            -H "Authorization: Bearer ${KEY}")
+          check_status "GET sessions" "$STATUS"
 
-          if [ "$STATUS" -eq 404 ]; then
-            echo "keep_alive table not found; falling back to SELECT on sessions..."
-            FALLBACK_STATUS=$(curl -sS -o /tmp/fallback.txt -w "%{http_code}" \
-              -X GET "${URL}/rest/v1/sessions?select=id&limit=1" \
-              -H "apikey: ${KEY}" \
-              -H "Authorization: Bearer ${KEY}")
-            echo "Fallback SELECT HTTP status: ${FALLBACK_STATUS}"
-            cat /tmp/fallback.txt
-            echo ""
-            if [ "$FALLBACK_STATUS" -ge 200 ] && [ "$FALLBACK_STATUS" -lt 300 ]; then
-              exit 0
-            fi
-          fi
+          STATUS=$(curl -sS -o /tmp/resp.txt -w "%{http_code}" \
+            -X GET "${URL}/rest/v1/clips?select=id&limit=1" \
+            -H "apikey: ${KEY}" \
+            -H "Authorization: Bearer ${KEY}")
+          check_status "GET clips" "$STATUS"
 
-          exit 1
+          # 4. Second write after a brief pause
+          sleep 2
+          NOW="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          STATUS=$(curl -sS -o /tmp/resp.txt -w "%{http_code}" \
+            -X POST "${URL}/rest/v1/keep_alive" \
+            -H "apikey: ${KEY}" \
+            -H "Authorization: Bearer ${KEY}" \
+            -H "Content-Type: application/json" \
+            -H "Prefer: resolution=merge-duplicates,return=representation" \
+            -d "{\"id\":1,\"last_ping\":\"${NOW}\"}")
+          check_status "POST keep_alive #2" "$STATUS"
