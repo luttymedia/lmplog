@@ -50,6 +50,7 @@ import { Session, AudioEntry, Language, SessionGroup, SessionMedia, StrictSummar
 
 import { LMPLOGIcon } from './components/LMPLOGIcon';
 import { SessionInfoModal } from './components/SessionInfoModal';
+import { saveSessionTimeAlerts } from './lib/timeAlerts';
 import { CustomSelect } from './components/CustomSelect';
 import { CustomCheckbox } from './components/CustomCheckbox';
 import { CustomSwitch } from './components/CustomSwitch';
@@ -684,7 +685,7 @@ export default function App() {
   const [editingSessionInfo, setEditingSessionInfo] = useState<Partial<Session> | null>(null);
   const [isNewSessionFlow, setIsNewSessionFlow] = useState(false);
 
-  const handleConfirmSessionInfo = async (data: Partial<Session>) => {
+  const handleConfirmSessionInfo = async (data: Partial<Session>, timeAlerts?: number[]) => {
     if (isNewSessionFlow) {
       const newSession: Session = {
         ...data,
@@ -697,6 +698,10 @@ export default function App() {
       } as Session;
 
       await db.saveSession(newSession);
+      if (timeAlerts) {
+        const saved = saveSessionTimeAlerts(newSession.id, timeAlerts);
+        window.dispatchEvent(new CustomEvent('lmplog-time-alerts-updated', { detail: { sessionId: newSession.id, alerts: saved } }));
+      }
 
       setSessions(prev => {
         const next = [newSession, ...prev];
@@ -709,6 +714,10 @@ export default function App() {
       navigateTo('detail', newSession.id, selectedGroupId);
     } else if (data.id) {
       await updateSession(data.id, data);
+      if (timeAlerts) {
+        const saved = saveSessionTimeAlerts(data.id, timeAlerts);
+        window.dispatchEvent(new CustomEvent('lmplog-time-alerts-updated', { detail: { sessionId: data.id, alerts: saved } }));
+      }
     }
     setEditingSessionInfo(null);
     setIsNewSessionFlow(false);

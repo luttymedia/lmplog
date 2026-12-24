@@ -3,7 +3,15 @@ import { Session, Clip, Marker, SessionMedia, ClipGroup } from '../types';
 import { db } from '../lib/db';
 import { AutoGrowingTextarea, BufferedAutoGrowingTextarea } from './AutoGrowingTextarea';
 import { CustomSelect } from './CustomSelect';
-import { Trash2, MessageSquarePlus, ChevronsUpDown, ChevronsDownUp, NotebookPen, Plus, RotateCcw, FolderPlus, ChevronDown, ChevronRight, GripVertical } from 'lucide-react';
+import { Trash2, MessageSquarePlus, ChevronsUpDown, ChevronsDownUp, NotebookPen, Plus, RotateCcw, FolderPlus, ChevronDown, ChevronRight, GripVertical, Bell, X } from 'lucide-react';
+import { TimeAlertsEditor } from './TimeAlertsEditor';
+import { TimeAlertSign } from './TimeAlertSign';
+import {
+  PRE_ALERT_LEAD_MS,
+  formatAlertPillLabel,
+  getSessionTimeAlerts,
+  saveSessionTimeAlerts
+} from '../lib/timeAlerts';
 import {
   DndContext,
   closestCenter,
@@ -218,6 +226,7 @@ function ClipTitleInput({ clip, onSave, onDelete, isExpanded, onToggle, clipGrou
         onClick={e => e.stopPropagation()}
         onChange={(e) => setLocalTitle(e.target.value)}
         onBlur={handleBlur}
+        onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
       />
       <div className="flex items-center gap-2 shrink-0 ml-2">
         {/* Group pill / picker */}
@@ -329,7 +338,11 @@ function GroupHeader({ group, clipCount, isExpanded, onToggle, onRename, onDelet
       />
       <span className="text-white/25 text-[10px] font-medium shrink-0">{clipCount}</span>
       <button
-        onClick={e => { e.stopPropagation(); onAddClip(); }}
+        onClick={e => {
+          e.stopPropagation();
+          handleBlur();
+          onAddClip();
+        }}
         title="Add clip to this group"
         className="text-white/30 hover:text-brand hover:bg-brand/10 transition-colors p-1 rounded-lg"
       >
@@ -371,6 +384,10 @@ export default function VideoLogger({
 }: VideoLoggerProps) {
   const [clips, setClips] = useState<Clip[]>([]);
   const [clipGroups, setClipGroups] = useState<ClipGroup[]>([]);
+  const clipGroupsRef = useRef<ClipGroup[]>([]);
+  useEffect(() => {
+    clipGroupsRef.current = clipGroups;
+  }, [clipGroups]);
   const [filterType, setFilterType] = useState<string>('All');
   const [clipToDelete, setClipToDelete] = useState<string | null>(null);
   const [groupToDelete, setGroupToDelete] = useState<string | null>(null);
@@ -384,8 +401,59 @@ export default function VideoLogger({
   // Per-clip start-offset (ms) — set before pressing play to align with camera footage
   const [clipOffsets, setClipOffsets] = useState<Record<string, number>>({});
 
+  // Time alerts (local-only, keyed by session ID)
+  const [timeAlerts, setTimeAlerts] = useState<number[]>(() => getSessionTimeAlerts(session.id));
+  const [dismissedAlertsByClip, setDismissedAlertsByClip] = useState<Record<string, number[]>>({});
+  const [openSignClipId, setOpenSignClipId] = useState<string | null>(null);
+  const [manualSignMinutes, setManualSignMinutes] = useState<number | null>(null);
+  const [manualInput, setManualInput] = useState('');
+  const [showAlertsModal, setShowAlertsModal] = useState(false);
+
   // Real-time ticker for running clips
   const [, setTick] = useState(0);
+
+  useEffect(() => {
+    setTimeAlerts(getSessionTimeAlerts(session.id));
+    setDismissedAlertsByClip({});
+    setOpenSignClipId(null);
+    setManualSignMinutes(null);
+    setManualInput('');
+  }, [session.id]);
+
+  useEffect(() => {
+    const handleAlertsUpdated = (e: Event) => {
+      const detail = (e as CustomEvent<{ sessionId: string; alerts: number[] }>).detail;
+      if (detail?.sessionId === session.id) {
+        setTimeAlerts(detail.alerts);
+      }
+    };
+    window.addEventListener('lmplog-time-alerts-updated', handleAlertsUpdated);
+    return () => window.removeEventListener('lmplog-time-alerts-updated', handleAlertsUpdated);
+  }, [session.id]);
+
+  const handleUpdateTimeAlerts = (next: number[]) => {
+    const saved = saveSessionTimeAlerts(session.id, next);
+    setTimeAlerts(saved);
+  };
+
+  const handleShowManualSign = () => {
+    const parsed = parseInt(manualInput, 10);
+    if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 999) return;
+    setManualSignMinutes(parsed);
+    setManualInput('');
+    setShowAlertsModal(false);
+  };
+
+  const dismissAlert = (clipId: string, minutes: number) => {
+    setDismissedAlertsByClip(prev => {
+      const existing = prev[clipId] || [];
+      if (existing.includes(minutes)) return prev;
+      return { ...prev, [clipId]: [...existing, minutes] };
+    });
+    if (openSignClipId === clipId) {
+      setOpenSignClipId(null);
+    }
+  };
 
   useEffect(() => {
     // Load clips for this session
@@ -489,7 +557,6 @@ export default function VideoLogger({
   }, []);
 
   const saveClip = async (clip: Clip) => {
-    await db.saveClip(clip);
     setClips(prev => {
       const idx = prev.findIndex(c => c.id === clip.id);
       if (idx >= 0) {
@@ -499,6 +566,7 @@ export default function VideoLogger({
       }
       return [...prev, clip];
     });
+    await db.saveClip(clip);
   };
 
   // ─── Group helpers ──────────────────────────────────────────────────────────
@@ -535,6 +603,10 @@ export default function VideoLogger({
   // ─── Clip CRUD ──────────────────────────────────────────────────────────────
 
   const handleAddClip = async (groupId?: string) => {
+    // Flush any focused clip or group title input before creating the new clip
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
     const newClip: Clip = {
       id: `clip-${Date.now()}`,
       sessionId: session.id,
@@ -547,20 +619,24 @@ export default function VideoLogger({
     await saveClip(newClip);
 
     if (groupId) {
-      // Append to the group's clipOrder
-      const group = clipGroups.find(g => g.id === groupId);
-      if (group) {
-        const updated = { ...group, clipOrder: [...group.clipOrder, newClip.id] };
+      // Read from ref so any synchronous rename (e.g. from input blur) is preserved
+      const next = clipGroupsRef.current.map(g =>
+        g.id === groupId ? { ...g, clipOrder: [...g.clipOrder, newClip.id] } : g
+      );
+      clipGroupsRef.current = next;
+      setClipGroups(next);
+      const updated = next.find(g => g.id === groupId);
+      if (updated) {
         await db.saveClipGroup(updated);
-        setClipGroups(prev => prev.map(g => g.id === groupId ? updated : g));
       }
     }
   };
 
   // FAB: adds to the last group if groups exist, otherwise orphan
   const handleFabAddClip = () => {
-    if (clipGroups.length > 0) {
-      handleAddClip(clipGroups[clipGroups.length - 1].id);
+    (document.activeElement as HTMLElement)?.blur();
+    if (clipGroupsRef.current.length > 0) {
+      handleAddClip(clipGroupsRef.current[clipGroupsRef.current.length - 1].id);
     } else {
       handleAddClip();
     }
@@ -595,8 +671,17 @@ export default function VideoLogger({
   const resetTimer = async (clip: Clip) => {
     const resetClip = { ...clip, startedAt: null, endedAt: null };
     await saveClip(resetClip);
-    // Also reset the offset for this clip
+    // Also reset the offset and dismissed alerts for this clip
     setClipOffsets(prev => ({ ...prev, [clip.id]: 0 }));
+    setDismissedAlertsByClip(prev => {
+      if (!(clip.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[clip.id];
+      return next;
+    });
+    if (openSignClipId === clip.id) {
+      setOpenSignClipId(null);
+    }
   };
 
   const toggleTimer = async (clip: Clip) => {
@@ -714,11 +799,15 @@ export default function VideoLogger({
   };
 
   const renameGroup = async (groupId: string, newTitle: string) => {
-    const group = clipGroups.find(g => g.id === groupId);
-    if (!group) return;
-    const updated = { ...group, title: newTitle };
-    await db.saveClipGroup(updated);
-    setClipGroups(prev => prev.map(g => g.id === groupId ? updated : g));
+    const next = clipGroupsRef.current.map(g =>
+      g.id === groupId ? { ...g, title: newTitle } : g
+    );
+    clipGroupsRef.current = next;
+    setClipGroups(next);
+    const updated = next.find(g => g.id === groupId);
+    if (updated) {
+      await db.saveClipGroup(updated);
+    }
   };
 
   const executeDeleteGroup = async (groupId: string) => {
@@ -1146,6 +1235,30 @@ export default function VideoLogger({
   // ─── Main render ────────────────────────────────────────────────────────────
   const orphanClips = getOrphanClips();
 
+  // Compute currently active pre-alert / alert based on the running clip's displayed elapsed time
+  const activeAlert: { clipId: string; minutes: number } | null = (() => {
+    if (timeAlerts.length === 0) return null;
+    const runningClips = clips
+      .filter(c => c.startedAt && !c.endedAt)
+      .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+    const activeClip = runningClips[0];
+    if (!activeClip || !activeClip.startedAt) return null;
+
+    const elapsedMs = Date.now() - activeClip.startedAt;
+    const triggered = timeAlerts.filter(min => elapsedMs >= min * 60_000 - PRE_ALERT_LEAD_MS);
+    if (triggered.length === 0) return null;
+
+    const latest = triggered[triggered.length - 1];
+    const dismissed = dismissedAlertsByClip[activeClip.id] || [];
+    if (dismissed.includes(latest)) return null;
+
+    return { clipId: activeClip.id, minutes: latest };
+  })();
+
+  const showingSign = openSignClipId && activeAlert && activeAlert.clipId === openSignClipId
+    ? activeAlert
+    : null;
+
   return (
     <div className="flex flex-col bg-transparent relative pb-20">
       <main className="flex-1 space-y-6">
@@ -1174,6 +1287,18 @@ export default function VideoLogger({
                     : <ChevronsUpDown className="w-4 h-4" />}
                 </button>
               )}
+              <button
+                onClick={() => setShowAlertsModal(true)}
+                className={`flex items-center gap-1 text-xs font-medium px-2.5 py-1 rounded-full transition-colors ${
+                  timeAlerts.length > 0
+                    ? 'text-amber-300 bg-amber-500/15 hover:bg-amber-500/25'
+                    : 'text-white/50 hover:text-white/80 bg-white/5 hover:bg-white/10'
+                }`}
+                title="Configure time alerts for this session"
+              >
+                <Bell className="w-3.5 h-3.5" />
+                {timeAlerts.length > 0 && <span>{timeAlerts.length}</span>}
+              </button>
               <button
                 onClick={handleAddGroup}
                 className="flex items-center gap-1 text-sm font-medium text-white/50 hover:text-white/80 bg-white/5 hover:bg-white/10 px-3 py-1 rounded-full transition-colors"
@@ -1265,6 +1390,111 @@ export default function VideoLogger({
           )}
         </section>
       </main>
+
+      {/* Active Time Alert Amber Pill */}
+      {activeAlert && !showingSign && (
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 flex items-center bg-amber-400 text-black rounded-full shadow-[0_8px_30px_rgba(245,158,11,0.45)] overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setOpenSignClipId(activeAlert.clipId)}
+            className="flex items-center gap-2 pl-4 pr-3 py-3 font-black uppercase tracking-wider text-sm hover:bg-amber-300 active:bg-amber-500 transition-colors"
+            title="Show full-screen horizontal sign"
+          >
+            <Bell className="w-4 h-4" strokeWidth={2.5} />
+            <span>{formatAlertPillLabel(activeAlert.minutes)}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => dismissAlert(activeAlert.clipId, activeAlert.minutes)}
+            className="pr-3.5 pl-2 py-3 border-l border-black/15 hover:bg-amber-300 active:bg-amber-500 transition-colors"
+            aria-label={`Dismiss ${activeAlert.minutes} minute alert`}
+            title="Dismiss alert"
+          >
+            <X className="w-4 h-4" strokeWidth={2.5} />
+          </button>
+        </div>
+      )}
+
+      {/* Full-screen horizontal sign */}
+      {manualSignMinutes !== null ? (
+        <TimeAlertSign
+          minutes={manualSignMinutes}
+          onBack={() => setManualSignMinutes(null)}
+          onDismiss={() => setManualSignMinutes(null)}
+        />
+      ) : showingSign && (
+        <TimeAlertSign
+          minutes={showingSign.minutes}
+          onBack={() => setOpenSignClipId(null)}
+          onDismiss={() => dismissAlert(showingSign.clipId, showingSign.minutes)}
+        />
+      )}
+
+      {/* Time Alerts Editor Modal */}
+      {showAlertsModal && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-[80] p-6" onClick={() => setShowAlertsModal(false)}>
+          <div className="bg-[#1e1e22]/95 border border-white/10 p-6 rounded-3xl max-w-sm w-full space-y-4 shadow-2xl" onClick={e => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <h3 className="text-lg font-bold flex items-center gap-2 text-white">
+                <Bell className="w-5 h-5 text-amber-400" />
+                Time Alerts
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowAlertsModal(false)}
+                className="p-1.5 rounded-lg text-white/40 hover:text-white hover:bg-white/10 transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-white/50">
+              An amber pill appears 30 seconds before each mark based on the clip timer. Tap it to show the horizontal sign.
+            </p>
+            <TimeAlertsEditor value={timeAlerts} onChange={handleUpdateTimeAlerts} />
+
+            {/* Immediate one-off sign */}
+            <div className="pt-3 border-t border-white/10 space-y-2">
+              <label className="block text-xs font-medium text-white/60">Show Immediately</label>
+              <div className="flex gap-2">
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min={1}
+                  max={999}
+                  value={manualInput}
+                  onChange={e => setManualInput(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleShowManualSign();
+                    }
+                  }}
+                  placeholder="Minutes (e.g. 17)..."
+                  className="flex-1 px-3 py-2 bg-white/5 rounded-xl text-sm border border-transparent focus:border-green-500/60 outline-none text-white placeholder-white/25 transition-colors"
+                />
+                <button
+                  type="button"
+                  onClick={handleShowManualSign}
+                  disabled={!manualInput || parseInt(manualInput, 10) <= 0}
+                  className="px-4 py-2 rounded-xl bg-green-600 hover:bg-green-500 disabled:opacity-30 disabled:cursor-not-allowed text-white text-xs font-bold transition-colors"
+                >
+                  Show
+                </button>
+              </div>
+            </div>
+
+            <div className="flex justify-end pt-2">
+              <button
+                type="button"
+                onClick={() => setShowAlertsModal(false)}
+                className="px-5 py-2.5 rounded-xl font-bold bg-brand hover:bg-brand-light text-black text-sm transition-colors"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* FAB: Add Clip (adds to last group, or orphan if none) */}
       <button

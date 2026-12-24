@@ -1,21 +1,25 @@
 import React, { useState, useEffect } from 'react';
 import { Session } from '../types';
 import { AutoGrowingTextarea, BufferedAutoGrowingTextarea } from './AutoGrowingTextarea';
-import { Save, FolderOpen, Check, Trash2 } from 'lucide-react';
+import { Save, FolderOpen, Check, Trash2, Bell } from 'lucide-react';
+import { TimeAlertsEditor } from './TimeAlertsEditor';
+import { getSessionTimeAlerts } from '../lib/timeAlerts';
 
 interface SessionInfoModalProps {
   initialData: Partial<Session>;
-  onConfirm: (data: Partial<Session>) => void;
+  onConfirm: (data: Partial<Session>, timeAlerts?: number[]) => void;
   onCancel: () => void;
   isNew?: boolean;
 }
 
 export function SessionInfoModal({ initialData, onConfirm, onCancel, isNew = false }: SessionInfoModalProps) {
   const [data, setData] = useState<Partial<Session>>(initialData);
+  const [timeAlerts, setTimeAlerts] = useState<number[]>(() => getSessionTimeAlerts(initialData.id));
 
   // Sync initialData if it changes while modal is open (unlikely, but safe)
   useEffect(() => {
     setData(initialData);
+    setTimeAlerts(getSessionTimeAlerts(initialData.id));
   }, [initialData]);
 
   // Template states
@@ -35,7 +39,7 @@ export function SessionInfoModal({ initialData, onConfirm, onCancel, isNew = fal
     if (!data.title?.trim()) {
       handleChange({ title: 'New Session' });
     }
-    onConfirm(data);
+    onConfirm(data, timeAlerts);
   };
 
   const handleSaveTemplate = (field: 'location' | 'equipment' | 'cameraSettings') => {
@@ -185,6 +189,13 @@ export function SessionInfoModal({ initialData, onConfirm, onCancel, isNew = fal
               </div>
               <span className="text-xs font-medium text-white/60 group-hover:text-white/80 transition-colors">Show in Review Mode</span>
             </label>
+          </div>
+          <div className="pt-2 border-t border-white/10">
+            <label className="flex items-center gap-1.5 text-xs font-medium text-white/60 mb-2">
+              <Bell size={13} className="text-amber-400" />
+              Time Alerts (minutes)
+            </label>
+            <TimeAlertsEditor value={timeAlerts} onChange={setTimeAlerts} />
           </div>
         </div>
 
